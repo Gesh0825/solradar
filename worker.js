@@ -16,7 +16,7 @@ const ADDR_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const HELIUS_API = 'https://api-mainnet.helius-rpc.com/v0/webhooks';
 const ST = 'https://data.solanatracker.io';
 const DS = 'https://api.dexscreener.com';
-const MAX_TRADES = 300;
+const MAX_TRADES = 150;
 const CLUSTER_WINDOW = 3600;      // seconds
 const MAX_KV_WRITES = 50000;      // Durable Object storage: 100,000 free writes/day
 const BOT_TRADES_PER_DAY = 300;   // auto wallets above this are dropped
@@ -31,6 +31,12 @@ const CORS = {
 
 // ---------------------------------------------------------------- helpers
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+// Cloudflare's free plan allows 50 outgoing requests per run; past that every call fails,
+// including saving progress. Count them so the feed can stop early and still save.
+let SUBREQ = 0;
+const _fetch = globalThis.fetch.bind(globalThis);
+globalThis.fetch = (...a) => { SUBREQ++; return _fetch(...a); };
+const SUBREQ_SOFT = 34; // stop reading new transactions past this, leaving room to save + alert
 const json = (v, status = 200) => new Response(JSON.stringify(v), { status, headers: { 'content-type': 'application/json', ...CORS } });
 const esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const short = a => `${a.slice(0, 4)}…${a.slice(-4)}`;
@@ -70,12 +76,13 @@ function storage(env) {
   const stub = env.STORE.get(env.STORE.idFromName('main'));
   return {
     async get(k, type) {
+      SUBREQ++;
       let v = await stub.getv(k);
       if (v == null && env.OLDKV) { v = await env.OLDKV.get(k).catch(() => null); if (v != null) await stub.putv(k, v); }
       if (v == null) return null;
       return type === 'json' ? JSON.parse(v) : v;
     },
-    put: (k, v) => stub.putv(k, v),
+    put: (k, v) => { SUBREQ++; return stub.putv(k, v); },
   };
 }
 async function getCfg(env) { return { ...DEFAULT_CFG, ...((await env.KV.get('cfg', 'json')) || {}) }; }
@@ -89,7 +96,22 @@ async function getState(env) {
 async function putState(env, s) {
   if ((s.writes || 0) >= MAX_KV_WRITES) return false; // keep inside the free daily limit
   s.writes = (s.writes || 0) + 1;
-  await env.KV.put('state', JSON.stringify(s));
+  // keep the saved state small: only tracked wallets' positions, newest 150 per wallet
+  try {
+    const cfg = await getCfg(env);
+    const keep = new Set(cfg.wallets.map(w => w.addr));
+    for (const a of Object.keys(s.pos || {})) {
+      if (!keep.has(a)) { delete s.pos[a]; continue; }
+      const e = Object.entries(s.pos[a]);
+      if (e.length > 150) s.pos[a] = Object.fromEntries(e.sort((x, y) => (y[1].t || 0) - (x[1].t || 0)).slice(0, 150));
+    }
+  } catch {}
+  try { await env.KV.put('state', JSON.stringify(s)); }
+  catch (e) {
+    // too big or storage hiccup: shrink the trade history and try once more
+    s.trades = (s.trades || []).slice(0, 60);
+    await env.KV.put('state', JSON.stringify(s));
+  }
   return true;
 }
 
@@ -245,7 +267,7 @@ async function ingest(env, cfg, st, seen, w, t) {
     return { changed: true, cfgChanged: true };
   }
 
-  const info = await tokenInfo(t.mint);
+  const info = await tokenInfo(t.mint, 2);
   if (t.post == null) {
     const now = await tokenBalance(env, addr, t.mint);
     if (now != null) { t.post = now; t.pre = t.side === 'BUY' ? Math.max(0, now - t.tokens) : now + t.tokens; }
@@ -256,6 +278,7 @@ async function ingest(env, cfg, st, seen, w, t) {
 
   st.pos[addr] ||= {};
   const pos = st.pos[addr][t.mint] || { cost: 0, q: t.quote };
+  pos.t = Date.now();
   let pnlLine = '';
   if (t.side === 'BUY') { if (pos.q === t.quote) pos.cost += t.amount; st.pos[addr][t.mint] = pos; }
   else {
@@ -369,6 +392,7 @@ async function pollFeed(env) {
   const seen = new Set(st.trades.map(t => t.key));
   let budget = FEED_TX_PER_RUN, cfgChanged = false, err = '';
   for (const w of cfg.wallets.slice()) {
+    if (SUBREQ > SUBREQ_SOFT) break; // the rest is picked up next minute
     const cur = st.cur[w.addr];
     let sigs;
     try {
@@ -385,7 +409,7 @@ async function pollFeed(env) {
     let last = null, all = true;
     const parsed = [];
     for (const x of todo) {
-      if (budget <= 0) { all = false; break; }
+      if (budget <= 0 || SUBREQ > SUBREQ_SOFT) { all = false; break; }
       budget--; feed.req++;
       const tx = await rpc(env, 'getTransaction', [x.signature, { encoding: 'jsonParsed', maxSupportedTransactionVersion: 1, commitment: 'confirmed' }]).catch(e => { err = e.message; return null; });
       last = x.signature;
@@ -394,11 +418,12 @@ async function pollFeed(env) {
     }
     // a buy that was already sold again within the same minute can't be copied: mark it
     parsed.forEach((t, i) => { if (t.side === 'BUY' && parsed.slice(i + 1).some(u => u.side === 'SELL' && u.mint === t.mint)) t.exited = true; });
+    st.cur[w.addr] = all ? sigs[0].signature : (last || cur);
     for (const t of parsed) {
+      if (SUBREQ > 44) break; // never run out of requests before saving
       const r = await ingest(env, cfg, st, seen, w, t);
       if (r.cfgChanged) cfgChanged = true;
     }
-    st.cur[w.addr] = all ? sigs[0].signature : (last || cur);
   }
   feed.err = err;
   if (err && !isRate(err) && Date.now() - (feed.errWarn || 0) > 3600000) {
@@ -559,12 +584,19 @@ async function scanCommand(env, args, reply) {
   const a = args.map(x => x.toLowerCase());
   const minHold = a.map(parseDur).find(v => v != null) ?? 3600;
   const all = a.includes('all');
+  const best = a.includes('best');
   const page = Math.max(1, +(a.find(x => /^p\d+$/.test(x)) || 'p1').slice(1));
-  await reply(`🔎 Scanning ${all ? 'the most profitable wallets' : 'famous traders'} of the last 7 days (ranks ${(page - 1) * 30 + 1}–${page * 30}) for day traders (typical hold ${holdText(minHold)}–24h)… about 30 seconds.`);
+  await reply(`🔎 Scanning ${all ? 'the most profitable wallets' : best ? 'famous traders profitable over 7 AND 30 days' : 'famous traders'} of the last 7 days (ranks ${(page - 1) * 30 + 1}–${page * 30}) for day traders (typical hold ${holdText(minHold)}–24h)… about 30 seconds.`);
   const src = all
     ? ((await stGet(env, '/v2/pnl/leaderboard/top?days=7&sort=realized&direction=desc&limit=100&minTrades=10&excludeArbitrage=true')).traders || [])
     : await famous(env, 7);
-  const board = src.filter(t => (t.period?.realized || 0) > 0).slice((page - 1) * 30, page * 30);
+  let board = src.filter(t => (t.period?.realized || 0) > 0);
+  // "best": only traders who are in profit over BOTH the last 7 days and the last 30 days (consistent, not one lucky week)
+  if (best) {
+    const m = new Set((await famous(env, 30)).filter(t => (t.period?.realized || 0) > 0).map(t => t.wallet));
+    board = board.filter(t => m.has(t.wallet));
+  }
+  board = board.slice((page - 1) * 30, page * 30);
   const tracked = new Set((await getCfg(env)).wallets.map(w => w.addr));
   const rows = [];
   for (const t of board) {
@@ -575,7 +607,9 @@ async function scanCommand(env, args, reply) {
     } catch (e) { rows.push({ t, err: e.message }); }
   }
   const ok = rows.filter(r => r.hold != null && r.closed >= 5);
-  const good = ok.filter(r => r.hold >= minHold && r.hold < 86400 && (r.win ?? 0) >= 0.45).sort((a, b) => (b.t.period.realized || 0) - (a.t.period.realized || 0)).slice(0, 8);
+  const minWin = best ? 0.5 : 0.45;
+  const good = ok.filter(r => r.hold >= minHold && r.hold < 86400 && (r.win ?? 0) >= minWin)
+    .sort(best ? (a, b) => (b.win - a.win) : (a, b) => (b.t.period.realized || 0) - (a.t.period.realized || 0)).slice(0, 8);
   const line = (r, i) => {
     const n = r.t.identity?.name || short(r.t.wallet), tw = twOf(r.t.identity?.twitter);
     return `${i + 1}. <b>${esc(n)}</b>${tw ? ' @' + esc(tw) : ''}${tracked.has(r.t.wallet) ? ' 📌' : ''}\n` +
@@ -583,7 +617,7 @@ async function scanCommand(env, args, reply) {
       `    <code>/add ${r.t.wallet} ${esc(n.replace(/\s+/g, ''))}</code>`;
   };
   if (good.length) {
-    return reply(`📋 <b>Day-traders</b> (close within the day: hold ${holdText(minHold)}–24h, win 45%+, profitable last 7 days)\n\n` + good.map(line).join('\n\n') +
+    return reply((best ? `🏆 <b>Most reliable day-traders</b> (profitable over BOTH 7 and 30 days, hold ${holdText(minHold)}–24h, win 50%+, best win rate first)\n\n` : `📋 <b>Day-traders</b> (close within the day: hold ${holdText(minHold)}–24h, win 45%+, profitable last 7 days)\n\n`) + good.map(line).join('\n\n') +
       `\n\nTap a <code>/add</code> line to copy it, then send it. 📌 = already tracked.\nChecked ${rows.length} traders; ${ok.length} had enough closed trades to measure.`);
   }
   const closest = ok.sort((a, b) => b.hold - a.hold).slice(0, 5);
@@ -618,6 +652,7 @@ const HELP = `<b>SolRadar</b>
 /top — famous traders, last 24h profit
 /week — famous traders, last 7 days
 /scan · /scan 2h · /scan p2 · /scan all — find day-traders who hold 1h+
+/scan best — only traders profitable over 7 AND 30 days, win 50%+
 /style &lt;wallet&gt; [more…] — how long a wallet holds, win rate, trades/day
 /list — wallets being tracked
 /add &lt;wallet&gt; [name] — track a wallet
@@ -836,6 +871,7 @@ const RESERVE_SOL = 0.01; // left for network fees and token-account rent
 async function getCopy(env) {
   const c = { ...COPY_DEFAULT, ...((await env.KV.get('copy', 'json')) || {}) };
   c.pos ||= {}; c.closed ||= []; c.who ||= [];
+  for (const [m, p] of Object.entries(c.pos)) if (p.pending && Date.now() - (p.at || 0) > 180000) delete c.pos[m];
   if (c.day !== today()) { c.day = today(); c.buysToday = 0; }
   return c;
 }
@@ -971,7 +1007,11 @@ let SOLUSD = { v: 0, at: 0 };
 async function solUsd() {
   if (Date.now() - SOLUSD.at < 300000 && SOLUSD.v) return SOLUSD.v;
   const i = await tokenInfo(WSOL, 2);
-  if (i?.price) SOLUSD = { v: i.price, at: Date.now() };
+  let v = i?.price;
+  if (!v) { // fallback: Jupiter's price service
+    try { const d = await (await fetch(`https://lite-api.jup.ag/price/v3?ids=${WSOL}`)).json(); v = +d?.[WSOL]?.usdPrice || 0; } catch {}
+  }
+  if (v) SOLUSD = { v, at: Date.now() };
   return SOLUSD.v;
 }
 // price in SOL per token -> "$81.2K" market cap (or "412 SOL" if the SOL price is unknown)
@@ -1255,6 +1295,7 @@ function cleanEnv(env) {
 
 export default {
   async fetch(req, env, ctx) {
+    SUBREQ = 0;
     env = cleanEnv(env);
     env.KV = storage(env);
     const url = new URL(req.url);
@@ -1288,6 +1329,7 @@ export default {
     }
   },
   async scheduled(event, env, ctx) {
+    SUBREQ = 0;
     env = cleanEnv(env);
     env.KV = storage(env);
     if (event.cron === '* * * * *') {
@@ -1305,8 +1347,9 @@ export default {
         }
       }
       ctx.waitUntil((async () => {
-        await pollFeed(env).catch(e => console.log('poll', e.stack || e.message));
+        // stop-loss / take-profit checks first, so they always have requests left
         await copyMonitor(env).catch(e => console.log('monitor', e.message));
+        await pollFeed(env).catch(e => console.log('poll', e.stack || e.message));
       })());
       return;
     }
