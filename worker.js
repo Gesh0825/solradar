@@ -2,13 +2,15 @@
 // Rule: when a 15-minute candle moves at least 2x the normal size for that hour, bet against it for 15 minutes.
 // It only sends messages and keeps score. It never trades and never touches a broker account.
 import { DurableObject } from 'cloudflare:workers';
+import { SEED } from './seed.js';
 
-const PIP = 0.0001;
+const PIP = 0.0001, FRESH = 120000;                                   // a price older than 2 minutes means the market is asleep
 export const RULE = { need: 2.0, warn: 1.7, firstHour: 3, lastHour: 22, days: 60, minDays: 20 };
-const DERIV = ['https://api.derivws.com/trading/v1/options/ws/public', 'https://api-core.deriv.com/options/v1/ws/public', 'https://ws.derivws.com/websockets/v3?app_id=1089'];
+// three independent live prices, no login needed
 const SWISSQUOTE = 'https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/EUR/USD';
-// Normal 15-minute move per hour in pips (Sept to Nov 2026). Used only until the live table has been worked out.
-const START_NORM = [2.2, 3.24, 2.84, 3.69, 3.57, 3.19, 2.94, 2.41, 2.88, 4.05, 4.89, 4.95, 4.24, 3.46, 3.97, 7.38, 5.57, 6.14, 4.83, 3.48, 3.08, 5.89, 2.67, 2.16];
+const TRUEFX = 'https://webrates.truefx.com/rates/connect.html?f=csv&c=EUR/USD';
+const DERIV = ['https://api-core.deriv.com/options/v1/ws/public', 'https://api.derivws.com/trading/v1/options/ws/public'];
+const NAME = { S: 'Swissquote', F: 'TrueFX', D: 'Deriv' };
 
 // ---------- clock: hours are counted from the New York close (17:00 New York = hour 0) ----------
 const nyOff = new Map();
@@ -34,22 +36,13 @@ const hhmmss = ms => mu(ms).toISOString().slice(11, 19);
 const dMon = ms => { const d = mu(ms); return d.getUTCDate() + ' ' + 'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split(' ')[d.getUTCMonth()]; };
 
 // ---------- the rule ----------
-// candles: [{t: start in ms, c: close}] sorted by time. Returns the normal move for each hour, using finished days only.
-export function normalMoves(candles, today, size = 900000) {
-  const by = Array.from({ length: 24 }, () => new Map());
-  for (let i = 1; i < candles.length; i++) {
-    if (candles[i].t - candles[i - 1].t !== size) continue;
-    const k = clock(candles[i].t);
-    if (k.day >= today) continue;
-    const r = candles[i].c - candles[i - 1].c, m = by[k.hour], v = m.get(k.day) || [0, 0];
-    v[0] += r * r; v[1]++; m.set(k.day, v);
-  }
-  return by.map(m => {
-    const days = [...m.keys()].sort().slice(-RULE.days);
-    if (days.length < RULE.minDays) return null;
-    return Math.sqrt(days.reduce((a, d) => a + m.get(d)[0] / m.get(d)[1], 0) / days.length);
-  });
+// rows: [{day, hour, ss: sum of squared moves in pips, n: how many}], oldest day first, finished days only. Returns the normal move for each hour.
+export function normals(rows) {
+  const by = Array.from({ length: 24 }, () => []);
+  for (const r of rows) by[r.hour].push(r.ss / r.n);
+  return by.map(m => { const d = m.slice(-RULE.days); return d.length < RULE.minDays ? null : Math.sqrt(d.reduce((a, x) => a + x, 0) / d.length) * PIP; });
 }
+export const seedRows = () => Object.entries(SEED).flatMap(([d, row]) => row.flatMap((v, hour) => v ? [{ day: `20${d.slice(0, 2)}-${d.slice(2, 4)}-${d.slice(4)}`, hour, ss: Array.isArray(v) ? v[0] : v, n: Array.isArray(v) ? v[1] : 4 }] : []));
 // one finished (or almost finished) candle: how big was the move, and is it a signal?
 export function judge(start, move, norm) {
   const k = clock(start), n = norm && norm[k.hour];
@@ -58,6 +51,7 @@ export function judge(start, move, norm) {
 }
 
 // ---------- prices ----------
+export const median = a => { const s = [...a].sort((x, y) => x - y), n = s.length; return n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2; };
 const late = (ms, what) => new Promise((_, no) => setTimeout(() => no(new Error(what + ' took too long')), ms));
 async function derivOnce(url, reqs, ms) {
   let ws;
@@ -85,23 +79,34 @@ async function derivOnce(url, reqs, ms) {
   } finally { try { ws && ws.close(1000); } catch {} }
 }
 let goodUrl = DERIV[0];
-async function deriv(env, reqs, ms = 3500) {
+async function deriv(env, reqs, ms) {
   const urls = env.DERIV_URL ? [env.DERIV_URL] : [goodUrl, ...DERIV.filter(u => u !== goodUrl)];
   const errs = [];
   for (const u of urls) { try { const r = await derivOnce(u, reqs, ms); goodUrl = u; return r; } catch (e) { errs.push(new URL(u).host + ': ' + (e.message || e)); } }
   throw new Error(errs.join(' | '));
 }
-const qCandles = (count, size, end = 'latest') => ({ ticks_history: 'frxEURUSD', adjust_start_time: 1, count, end: String(end), style: 'candles', granularity: size / 1000 });
-const qTick = (end = 'latest') => ({ ticks_history: 'frxEURUSD', adjust_start_time: 1, count: 1, end: String(end), style: 'ticks' });
-const toCandles = m => (m.candles || []).map(c => ({ t: c.epoch * 1000, c: +c.close }));
+// the last price at or before each moment ('latest' = now)
+async function derivTicks(env, when, ms = 2500) {
+  const r = await deriv(env, when.map(w => ({ ticks_history: 'frxEURUSD', adjust_start_time: 1, count: 1, end: w === 'latest' ? w : String(Math.floor(w / 1000)), style: 'ticks' })), ms);
+  return r.map(m => ({ p: +m.history.prices.at(-1), t: m.history.times.at(-1) * 1000 }));
+}
+const sane = (q, who) => { if (!(q.p > 0.5 && q.p < 2.5 && q.t > 0)) throw new Error(who + ' sent an odd price'); return q; };
 async function swissquote(env) {
-  const r = await fetch(env.SQ_URL || SWISSQUOTE, { signal: AbortSignal.timeout(3500), headers: { 'cache-control': 'no-cache' } });
+  const r = await fetch(env.SQ_URL || SWISSQUOTE, { signal: AbortSignal.timeout(3000), headers: { 'cache-control': 'no-cache' } });
   if (!r.ok) throw new Error('Swissquote answered ' + r.status);
   const all = (await r.json()).filter(x => x.spreadProfilePrices && x.spreadProfilePrices.length).sort((a, b) => b.ts - a.ts);
   if (!all.length) throw new Error('Swissquote sent no price');
   const q = [...all[0].spreadProfilePrices].sort((a, b) => (a.ask - a.bid) - (b.ask - b.bid))[0];
-  return { p: (q.bid + q.ask) / 2, t: all[0].ts };
+  return sane({ p: (q.bid + q.ask) / 2, t: all[0].ts }, 'Swissquote');
 }
+async function truefx(env) {
+  const r = await fetch(env.TFX_URL || TRUEFX, { signal: AbortSignal.timeout(3000), headers: { 'cache-control': 'no-cache' } });
+  if (!r.ok) throw new Error('TrueFX answered ' + r.status);
+  const f = (await r.text()).trim().split(/[\r\n]+/)[0].split(',');       // EUR/USD,time,1.05,935,1.05,937,...
+  if (f[0] !== 'EUR/USD') throw new Error('TrueFX sent no price');
+  return sane({ p: (+(f[2] + f[3]) + +(f[4] + f[5])) / 2, t: +f[1] }, 'TrueFX');
+}
+const err = e => ({ e: String(e && e.message || e) });
 
 // ---------- the always-on part ----------
 export class Brain extends DurableObject {
@@ -112,6 +117,8 @@ export class Brain extends DurableObject {
     ctx.blockConcurrencyWhile(async () => {
       this.sql.exec('CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT)');
       this.sql.exec('CREATE TABLE IF NOT EXISTS tasks(type TEXT, ref INTEGER, at INTEGER, PRIMARY KEY(type, ref))');
+      this.sql.exec('CREATE TABLE IF NOT EXISTS moves(day TEXT, hour INTEGER, ss REAL, n INTEGER, PRIMARY KEY(day, hour))');
+      if (!this.sql.exec('SELECT COUNT(*) AS n FROM moves').one().n) for (const r of seedRows()) this.sql.exec('INSERT INTO moves(day,hour,ss,n) VALUES(?,?,?,?)', r.day, r.hour, r.ss, r.n);
       this.sql.exec('CREATE TABLE IF NOT EXISTS signals(id INTEGER PRIMARY KEY, side TEXT, move REAL, x REAL, close REAL, entry REAL, exit REAL, pips REAL, res TEXT)');
     });
   }
@@ -165,51 +172,44 @@ export class Brain extends DurableObject {
     } finally { await this.arm(); }
   }
 
-  // ----- prices for one candle -----
-  ready() { return this.env.TEST_NORM ? Array(24).fill(+this.env.TEST_NORM) : (this.get('norm') || {}).v || null; }
-  async table(force) {
-    const today = clock(Date.now()).day, saved = this.get('norm');
+  // ----- how big is a normal move? worked out once a day from the finished days -----
+  table() {
     if (this.env.TEST_NORM) return Array(24).fill(+this.env.TEST_NORM);
-    if (!force && saved && saved.day === today) return saved.v;
-    if (!force && saved && Date.now() - (this.get('normTry') || 0) < 1800000) return saved.v;
-    this.put('normTry', Date.now());
-    try {
-      const all = new Map(); let end = 'latest';
-      for (let i = 0; i < 8; i++) {
-        const [m] = await deriv(this.env, [qCandles(1000, this.size, end)], 8000), c = toCandles(m);
-        if (!c.length) break;
-        const before = all.size; c.forEach(x => all.set(x.t, x));
-        if (all.size === before) break;
-        end = c[0].t / 1000 - 1;
-      }
-      const v = normalMoves([...all.values()].sort((a, b) => a.t - b.t), today, this.size);
-      if (v.filter(Boolean).length < 20) throw new Error('not enough history yet');
-      this.put('norm', { day: today, v, n: all.size }); return v;
-    } catch (e) {
-      this.put('lastError', { t: Date.now(), e: 'normal moves: ' + (e.message || e) });
-      return saved ? saved.v : START_NORM.length ? START_NORM.map(p => p * PIP) : null;
+    const today = clock(Date.now()).day, saved = this.get('norm');
+    if (saved && saved.day === today && saved.days) return saved.v;
+    const rows = this.sql.exec('SELECT day, hour, ss, n FROM moves WHERE day<? ORDER BY day', today).toArray(), v = normals(rows);
+    this.put('norm', { day: today, v, days: new Set(rows.map(r => r.day)).size, upTo: rows.length ? rows.at(-1).day : null });
+    this.sql.exec('DELETE FROM moves WHERE day<?', new Date(Date.now() - 200 * 86400000).toISOString().slice(0, 10));
+    return v;
+  }
+  learn(start, move) {
+    const k = clock(start);
+    if (k.open) this.sql.exec('INSERT INTO moves(day,hour,ss,n) VALUES(?,?,?,1) ON CONFLICT(day,hour) DO UPDATE SET ss=ss+excluded.ss, n=n+1', k.day, k.hour, (move / PIP) ** 2);
+  }
+  // ----- the move since `start`, measured by up to three sources. The middle one counts, so one bad price can't make a signal -----
+  // `end` is the close of the candle; without it this is the move so far
+  async look(start, end) {
+    const t0 = Date.now(), old = this.get('smp') || {}, had = old.at === start ? old : {};
+    const [s, f, d] = await Promise.all([swissquote(this.env), truefx(this.env), Promise.race([derivTicks(this.env, end ? ['latest', end, start] : ['latest', start]), late(1800, 'Deriv')])].map(p => p.catch(err)));
+    const now = Date.now(), fresh = q => !!q && !q.e && now - q.t < FRESH, dNow = Array.isArray(d) ? d[0] : d, px = {}, mv = {};
+    let slip = 0;                                                       // if the check itself ran late, take off what the price did since the close
+    if (fresh(dNow)) {
+      const b = d.at(-1), c = end ? d[1] : dNow; px.D = c.p;
+      if (start - b.t < FRESH && (!end || end - c.t < FRESH)) mv.D = c.p - b.p;
+      if (end && t0 - end > 5000) slip = dNow.p - c.p;
     }
+    if (fresh(s)) { px.S = s.p - slip; if (had.S) mv.S = px.S - had.S; }
+    if (fresh(f)) { px.F = f.p - slip; if (had.F) mv.F = px.F - had.F; }
+    const note = q => q.e || (fresh(q) ? 'OK' : 'no new price since ' + hhmm(q.t)), said = [s, f, dNow].filter(q => !q.e), asleep = !Object.keys(px).length && said.length > 0;
+    this.put('feed', { t: now, S: note(s), F: note(f), D: note(dNow), asleep });
+    return { got: Object.keys(mv).length ? { move: median(Object.values(mv)), close: median(Object.values(px)), src: Object.keys(mv).map(k => NAME[k]).join(', ') } : null, any: Object.keys(px).length > 0, asleep, smp: { at: end, S: px.S, F: px.F } };
   }
-  // move of the candle that starts at `start`, from the main feed, or from the backup if the main one is down
-  async candle(start) {
-    const sq = swissquote(this.env).catch(e => ({ e: String(e.message || e) }));
-    let main = null, why = '', asleep = false;
-    try {
-      const [m, tk] = await deriv(this.env, [qCandles(4, this.size), qTick()]), c = toCandles(m), a = c.find(x => x.t === start), b = c.find(x => x.t === start - this.size);
-      const tt = tk.history && tk.history.times ? tk.history.times.at(-1) * 1000 : 0;
-      if (a && b && Date.now() - tt < 120000) main = { close: a.c, move: a.c - b.c, src: 'Deriv' }; else { asleep = !!tt && Date.now() - tt >= 120000; why = asleep ? 'no new prices, market closed?' : 'candle missing'; }
-    } catch (e) { why = String(e.message || e); }
-    const s = main ? await Promise.race([sq, new Promise(f => setTimeout(() => f(null), 50))]) : await sq;
-    const old = this.get('sq'); let back = null;
-    if (s && s.p && Date.now() - s.t < 120000 && old && old.at === start) back = { close: s.p, move: s.p - old.p, src: 'Swissquote' };
-    this.put('feed', { t: Date.now(), main: main ? 'OK' : why, back: s ? (s.p ? 'OK' : s.e) : (this.get('feed') || {}).back || 'OK' });
-    return { got: main || back, asleep, sqp: s && s.p && Date.now() - s.t < 120000 ? s.p : null, sq };
-  }
+  // price at one moment, by source: live when the moment is now, from Deriv's history when it has passed
   async priceAt(ms) {
-    const sec = Math.floor(ms / 1000);
-    try { const [m] = await deriv(this.env, [qTick(sec)], 3500), h = m.history, t = h.times.at(-1); if (t <= sec && sec - t < 120) return +h.prices.at(-1); } catch {}
-    if (Date.now() - ms > this.part(20000)) throw new Error('no price for that moment yet');
-    return (await swissquote(this.env)).p;
+    const out = {}, live = Date.now() - ms < 8000, put = (k, ref) => q => { if (Math.abs(ref - q.t) < FRESH) out[k] = q.p; };
+    await Promise.allSettled([live && swissquote(this.env).then(put('S', Date.now())), live && truefx(this.env).then(put('F', Date.now())), derivTicks(this.env, [ms]).then(([q]) => put('D', ms)(q))]);
+    if (!Object.keys(out).length) throw new Error('no price for that moment');
+    return out;
   }
   // run one scoring step; if there is no price, try again every 30 seconds for 2 hours
   async scoring(type, T, at, use) {
@@ -221,8 +221,9 @@ export class Brain extends DurableObject {
     await use(p);
   }
   async price() {
-    try { const [m] = await deriv(this.env, [qTick()], 3000), h = m.history; if (Date.now() - h.times.at(-1) * 1000 < 120000) return +h.prices.at(-1); } catch {}
-    const s = await swissquote(this.env); return s.p;
+    const q = (await Promise.all([swissquote(this.env), truefx(this.env)].map(p => p.catch(err)))).filter(x => !x.e && Date.now() - x.t < FRESH).map(x => x.p);
+    if (q.length) return median(q);
+    const [d] = await derivTicks(this.env, ['latest']); return d.p;
   }
 
   // ----- one minute before the close: get ready -----
@@ -230,9 +231,9 @@ export class Brain extends DurableObject {
     if (Date.now() > T) return;
     const start = T - this.size, k = clock(start);
     if (!k.open || k.hour < RULE.firstHour || k.hour > RULE.lastHour) return;
-    const { got } = await this.candle(start);
+    const { got } = await this.look(start);
     if (!got) return;
-    const j = judge(start, got.move, this.ready() || await this.table());
+    const j = judge(start, got.move, this.table());
     if (!j.ok || j.x < RULE.warn) return;
     this.put('warned', T);
     if (this.alertsOn() && this.get('warnOff') !== true) await this.say(`👀 <b>Get ready.</b> ${j.side} may come at ${hhmm(T)}.\nOpen EUR/USD (not OTC), set 15 min, and wait for the signal.`);
@@ -241,14 +242,12 @@ export class Brain extends DurableObject {
   async close(T) {
     const start = T - this.size, k = clock(start), warned = this.get('warned') === T;
     if (!clock(T).open && !k.open) return;
-    const { got, asleep, sqp, sq } = await this.candle(start);
-    // remember the backup price at this close, so the backup can measure the next candle alone
-    const keep = sqp ?? (await sq).p; if (keep) this.put('sq', { at: T, p: keep });
-    if (!got) return asleep ? undefined : this.down(warned);
-    const j = judge(start, got.move, this.ready() || await this.table());
-    await this.decide(T, j, got, warned);
+    const { got, any, asleep, smp } = await this.look(start, T);
+    this.put('smp', smp);                                                // the next candle is measured from these prices
+    if (!any) return asleep ? undefined : this.down(warned);
+    if (got) { await this.decide(T, judge(start, got.move, this.table()), got, warned); this.learn(start, got.move); }
+    else if (warned && this.alertsOn()) await this.say('✖️ No signal: I could not measure this candle.');
     if (this.get('downSince')) { this.put('downSince', null); if (this.get('downTold')) { this.put('downTold', false); await this.say('✅ Prices are back. Signals are running again.'); } }
-    await this.table();                                                 // once a day: refresh the normal moves
   }
   async decide(T, j, got, warned) {
     this.put('last', { T, move: got.move, x: j.x, n: j.n, close: got.close, src: got.src });
@@ -267,14 +266,18 @@ export class Brain extends DurableObject {
   async entry(T) {
     const at = T + this.part(10000);
     await this.scoring('entry', T, at, p => {
-      this.sql.exec('UPDATE signals SET entry=? WHERE id=?', p, T);
+      this.put('e' + T, p);
+      this.sql.exec('UPDATE signals SET entry=? WHERE id=?', median(Object.values(p)), T);
       this.sql.exec('INSERT OR REPLACE INTO tasks(type,ref,at) VALUES(?,?,?)', 'exit', T, at + this.size);
     });
   }
   async exit(T) {
     const s = this.sql.exec('SELECT * FROM signals WHERE id=?', T).toArray()[0], at = T + this.part(10000) + this.size;
     if (!s || s.res !== 'open' || !s.entry) return;
-    await this.scoring('exit', T, at, async p => {
+    await this.scoring('exit', T, at, async q => {
+      const was = this.get('e' + T) || {}, same = Object.keys(q).filter(k => was[k]);      // compare each source with itself
+      const p = s.entry + (same.length ? median(same.map(k => q[k] - was[k])) : median(Object.values(q)) - s.entry);
+      this.sql.exec('DELETE FROM kv WHERE k=?', 'e' + T);
       const pips = Math.round((p - s.entry) / PIP * (s.side === 'HIGHER' ? 1 : -1) * 10) / 10, res = pips > 0 ? 'right' : pips < 0 ? 'wrong' : 'tie';
       this.sql.exec('UPDATE signals SET exit=?, pips=?, res=? WHERE id=?', p, pips, res, T);
       if (this.alertsOn()) await this.say(`${res === 'right' ? '✅ <b>Right</b>' : res === 'wrong' ? '❌ <b>Wrong</b>' : '➖ <b>Tie</b>, stake back'}: ${s.side} ${s.entry.toFixed(5)} → ${p.toFixed(5)} (${pips > 0 ? '+' : ''}${pips.toFixed(1)} pips)\n${this.line(this.tally(0))}`);
@@ -291,28 +294,15 @@ export class Brain extends DurableObject {
   async health() {
     const now = Date.now(), iso = t => t ? new Date(t).toISOString().slice(0, 19) + 'Z' : null;
     let c = this.get('chk');
-    if (!c || now - c.t > 60000) {
+    if (!c || now - c.t > 60000 || !c.prices) {
       this.put('chk', { ...(c || {}), t: now });
-      const [main, back] = await Promise.all([
-        deriv(this.env, [qTick()]).then(([m]) => ({ price: +m.history.prices.at(-1), at: iso(m.history.times.at(-1) * 1000) }), e => String(e.message || e)),
-        swissquote(this.env).then(x => ({ price: +x.p.toFixed(5), at: iso(x.t) }), e => String(e.message || e))]);
-      this.put('chk', c = { t: now, main, back });
-      if (!this.ready()) await this.table();
+      const show = q => q.e || q.p.toFixed(5) + ' at ' + iso(q.t), [S, F, D] = await Promise.all([swissquote(this.env), truefx(this.env), derivTicks(this.env, ['latest']).then(d => d[0])].map(p => p.catch(err)));
+      this.put('chk', c = { t: now, prices: { Swissquote: show(S), TrueFX: show(F), Deriv: show(D) } });
+      this.table();
       if (!this.sql.exec('SELECT COUNT(*) AS n FROM tasks').one().n) await this.arm();
     }
-    const l = this.get('last'), n = this.get('norm'), at = this.sql.exec('SELECT MIN(at) AS a FROM tasks').one().a, e = this.get('tgError');
-    return { running: !!at && at > now - 60000, nextCheck: iso(at), mainFeed: c.main, backupFeed: c.back, checkedAt: iso(c.t), history: n ? n.n + ' candles, ' + n.day : 'not read yet', lastCandle: l && { closedAt: iso(l.T), price: l.close, timesNormal: +l.x.toFixed(2), from: l.src }, connected: !!this.get('since'), telegramProblem: !!e && now - e.t < 86400000, lastFeedCheck: this.get('feed'), lastError: this.get('lastError'), address: new URL(goodUrl).host };
-  }
-  // TEMPORARY: which price sources answer from here?
-  async probe() {
-    const now = Date.now(); if (now - (this.get('probeAt') || 0) < 15000) return this.get('probe'); this.put('probeAt', now);
-    const T = Math.floor(now / 900000) * 900, pg = async (name, url, h = {}) => { const t0 = Date.now(); try { const r = await fetch(url, { signal: AbortSignal.timeout(5000), headers: h }), x = await r.text(), i = x.search(/EUR\/?USD/); return [name, r.status, Date.now() - t0, x.slice(i > 0 ? i - 20 : 0).replace(/\s+/g, ' ').slice(0, 230)]; } catch (e) { return [name, 'x', Date.now() - t0, String(e.message || e)]; } };
-    const dv = async (name, url, reqs) => { const t0 = Date.now(); try { const r = await derivOnce(url, reqs, 6000); return [name, 'ok', Date.now() - t0, JSON.stringify(r.map(m => m.history ? [m.history.times.at(-1), m.history.prices.at(-1)] : (m.candles || []).length)).slice(0, 200)]; } catch (e) { return [name, 'x', Date.now() - t0, String(e.message || e).slice(0, 200)]; } };
-    const out = await Promise.all([
-      pg('swissquote', SWISSQUOTE), pg('fxcm', 'https://rates.fxcm.com/RatesXML'), pg('truefx', 'https://webrates.truefx.com/rates/connect.html?f=csv&c=EUR/USD'),
-      pg('yahoo', 'https://query1.finance.yahoo.com/v8/finance/chart/EURUSD=X?interval=1m&range=1d', { 'user-agent': 'Mozilla/5.0' }), pg('kraken', 'https://api.kraken.com/0/public/Ticker?pair=EURUSD'), pg('bitstamp', 'https://www.bitstamp.net/api/v2/ticker/eurusd/'),
-      dv('deriv core ticks', DERIV[1], [qTick(), qTick(T), qTick(T - 900)]), dv('deriv core candles', DERIV[1], [qCandles(4, 900000)]), dv('deriv ws ticks', DERIV[0], [qTick(), qTick(T), qTick(T - 900)])]);
-    const r = { t: new Date(now).toISOString(), out }; this.put('probe', r); return r;
+    const l = this.get('last'), n = this.get('norm'), at = this.sql.exec('SELECT MIN(at) AS a FROM tasks').one().a, e = this.get('tgError'), x = this.get('lastError'), day = t => !!t && now - t < 86400000;
+    return { running: !!at && at > now - 60000, nextCheck: iso(at), prices: c.prices, checkedAt: iso(c.t), normalMoves: n && n.days ? `${n.days} days, up to ${n.upTo}` : 'not worked out yet', lastCandle: l && { closedAt: iso(l.T), price: +l.close.toFixed(5), timesNormal: +l.x.toFixed(2), from: l.src }, connected: !!this.get('since'), telegramProblem: day(e && e.t), lastError: day(x && x.t) ? iso(x.t) + ' ' + x.e : null };
   }
   // ----- commands -----
   begin() { if (!this.get('since')) { this.sql.exec('DELETE FROM signals'); this.put('since', Date.now()); } }   // the score starts when the owner is connected
@@ -327,13 +317,11 @@ export class Brain extends DurableObject {
     const mine = String(this.env.OWNER_CHAT_ID || '').replace(/\s+/g, '');
     if (/^\d{5,}$/.test(mine) && this.get('owner') !== +mine) this.put('owner', +mine);
     await this.arm();
-    const norm = await this.table(true);
-    let feed; try { feed = (await this.price()).toFixed(5); } catch (e) { feed = 'no price: ' + (e.message || e); }
-    const back = await swissquote(this.env).then(s => s.p.toFixed(5), e => String(e.message || e));
-    const live = this.get('norm');
+    this.table();
+    let price; try { price = (await this.price()).toFixed(5); } catch (e) { price = 'no price: ' + (e.message || e); }
     const told = this.get('owner') ? await this.say('🚀 EUR/USD signal bot is installed and running. /help') : null;
     if (told && told.ok) this.begin();
-    return { ok: true, price: feed, backup: back, normalMoves: live ? live.n + ' candles read' : norm ? 'starter table' : 'none', owner: !!this.get('owner'), messageSent: !!(told && told.ok) };
+    return { ok: true, price, normalMovesFrom: this.get('norm') ? this.get('norm').days + ' days' : 'test', owner: !!this.get('owner'), messageSent: !!(told && told.ok) };
   }
   async update(u) {
     const m = u.message; if (!m || !m.text) return;
@@ -366,21 +354,21 @@ export class Brain extends DurableObject {
     }
     if (c === '/test') return this.say(`🔴 <b>LOWER now</b>  (TEST, don’t trade this)\nEUR/USD (not OTC), 15 minutes\n<b>Enter before ${hhmmss(Date.now() + 60000)}</b>, or skip it.\n\nPrice 1.06000 after +8.4 pips (2.1x normal).\nSkip if the payout is under 86%.`);
     if (c === '/status') return this.status();
-    if (c === '/raw') return this.say('<code>' + JSON.stringify({ feed: this.get('feed'), last: this.get('last'), norm: (this.get('norm') || {}).day, err: this.get('lastError'), tg: this.get('tgError'), tasks: this.sql.exec('SELECT type, at FROM tasks ORDER BY at').toArray().map(t => t.type + ' ' + hhmmss(t.at)) }, null, 1).replace(/[<&]/g, '') + '</code>');
+    if (c === '/raw') return this.say('<code>' + JSON.stringify({ feed: this.get('feed'), last: this.get('last'), norm: { ...(this.get('norm') || {}), v: undefined }, err: this.get('lastError'), tg: this.get('tgError'), tasks: this.sql.exec('SELECT type, at FROM tasks ORDER BY at').toArray().map(t => t.type + ' ' + hhmmss(t.at)) }, null, 1).replace(/[<&]/g, '') + '</code>');
     return this.say('I don’t know that one. /help shows what I can do.');
   }
   score() {
     const all = this.tally(0), now = Date.now(), d0 = Math.floor((now + 4 * 3600000) / 86400000) * 86400000 - 4 * 3600000, today = this.tally(d0), month = this.tally(now - 30 * 86400000), pay = this.get('payout') || 89, stake = this.get('stake') || 10, n = all.right + all.wrong, need = 100 / (1 + pay / 100);
     const money = o => { const v = o.right * stake * pay / 100 - o.wrong * stake; return (v < 0 ? '-$' : '+$') + Math.abs(v).toFixed(2); };
-    if (!n && !all.tie) return this.say('📊 No finished signals yet. Expect about 4 or 5 a day.');
+    if (!n && !all.tie) return this.say('📊 No finished signals yet. Expect about 3 or 4 a day.');
     const f = o => `${o.right} right, ${o.wrong} wrong${o.tie ? `, ${o.tie} tie` : ''}${o.right + o.wrong ? ` (${(100 * o.right / (o.right + o.wrong)).toFixed(0)}%)` : ''}`;
     return this.say(`📊 <b>Score since ${dMon(this.get('since') || now)}</b>\nAll: ${f(all)}\nLast 30 days: ${f(month)}\nToday: ${f(today)}\n\nAt $${stake} a trade and ${pay}% payout: <b>${money(all)}</b>\nBreak-even is ${need.toFixed(1)}%.${n < 100 ? '\n\nUnder 100 signals, luck still decides a lot. My test over 5,000 trades gave about 55%.' : ''}`);
   }
   async status() {
     let p = 'no price'; try { p = (await this.price()).toFixed(5); } catch {}
-    const now = Date.now(), k = clock(now), T = (Math.floor(now / this.size) + 1) * this.size, norm = await this.table(), n = norm && norm[k.hour], f = this.get('feed') || {}, l = this.get('last'), q = this.get('quiet');
+    const now = Date.now(), k = clock(now), T = (Math.floor(now / this.size) + 1) * this.size, norm = this.table(), n = norm && norm[k.hour], f = this.get('feed') || {}, bad = Object.keys(NAME).filter(x => f[x] && f[x] !== 'OK').map(x => NAME[x]), l = this.get('last'), q = this.get('quiet');
     const hours = k.open && k.hour >= RULE.firstHour && k.hour <= RULE.lastHour;
-    return this.say(`${!k.open ? '😴 Market closed for the weekend' : /market closed/.test(f.main || '') ? '😴 EUR/USD is not moving, probably a holiday' : this.get('downSince') ? '⚠️ Can’t read the candles' : hours ? '🟢 Running' : '😴 Resting hours (signals run from about 5am to 1am)'}\nEUR/USD ${p}\nMain feed: ${f.main || 'not used yet'}. Backup: ${f.back || 'not used yet'}\n${n ? `Normal move this hour: ${(n / PIP).toFixed(1)} pips, so a signal needs ${(2 * n / PIP).toFixed(1)}\n` : ''}${l ? `Last candle (${hhmm(l.T)}): ${l.move > 0 ? '+' : ''}${(l.move / PIP).toFixed(1)} pips, ${l.x.toFixed(1)}x normal\n` : ''}Next check: ${hhmm(T)}\nAlerts: ${this.get('paused') ? 'off (/resume)' : 'on'}${q ? `, quiet ${q[0]}:00 to ${q[1]}:00` : ''}${this.get('warnOff') ? ', no get-ready alerts' : ''}`);
+    return this.say(`${!k.open ? '😴 Market closed for the weekend' : f.asleep ? '😴 EUR/USD is not moving, probably a holiday' : this.get('downSince') ? '⚠️ Can’t read the candles' : hours ? '🟢 Running' : '😴 Resting hours (signals run from about 5am to 1am)'}\nEUR/USD ${p}\n${f.asleep ? '' : `Price feeds: ${f.t ? `${3 - bad.length} of 3 working${bad.length ? ` (not ${bad.join(', ')})` : ''}` : 'first check is coming'}\n`}${n ? `Normal move this hour: ${(n / PIP).toFixed(1)} pips, so a signal needs ${(2 * n / PIP).toFixed(1)}\n` : ''}${l ? `Last candle (${hhmm(l.T)}): ${l.move > 0 ? '+' : ''}${(l.move / PIP).toFixed(1)} pips, ${l.x.toFixed(1)}x normal\n` : ''}Next check: ${hhmm(T)}\nAlerts: ${this.get('paused') ? 'off (/resume)' : 'on'}${q ? `, quiet ${q[0]}:00 to ${q[1]}:00` : ''}${this.get('warnOff') ? ', no get-ready alerts' : ''}`);
   }
 }
 
@@ -420,7 +408,6 @@ export default {
       if (req.headers.get('x-pass') !== await secret('setup', token)) return Response.json({ ok: false, error: 'wrong pass' }, { status: 403 });
       try { return Response.json(await brain(env).setup(url.origin)); } catch (e) { return Response.json({ ok: false, error: String(e.message || e) }, { status: 500 }); }
     }
-    if (url.pathname === '/probe') return new Response(JSON.stringify(await brain(env).probe(), null, 1));
     try { return Response.json({ bot: 'EUR/USD 15-minute signals', ...(await brain(env).health()) }, { headers: { 'cache-control': 'no-store' } }); } catch (e) { return Response.json({ running: false, error: String(e.message || e) }, { status: 500 }); }
   },
   // safety net: if the schedule ever stops, this starts it again
