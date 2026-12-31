@@ -1,0 +1,79 @@
+name: Install EURUSD signal bot
+on:
+  push:
+    branches: [eurusd-signals]
+concurrency:
+  group: eurusd-signals
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      CF_RAW: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      ACC_RAW: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      TG_RAW: ${{ secrets.EURUSD_BOT_TOKEN }}
+      OWNER_RAW: ${{ secrets.TELEGRAM_CHAT_ID }}
+      WRANGLER_SEND_METRICS: 'false'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check the keys
+        id: keys
+        run: |
+          CF_KEY="$(printf '%s' "$CF_RAW" | tr -d '[:space:]')"
+          TG_KEY="$(printf '%s' "$TG_RAW" | tr -d '[:space:]' | sed 's/^[Bb][Oo][Tt]//')"
+          OWNER_KEY="$(printf '%s' "$OWNER_RAW" | tr -d '[:space:]')"
+          [ -n "$CF_KEY" ] || { echo "::error::The secret CLOUDFLARE_API_TOKEN is missing."; exit 1; }
+          echo "::add-mask::$CF_KEY"
+          if [ -n "$OWNER_KEY" ]; then echo "::add-mask::$OWNER_KEY"; fi
+          if [ -n "$TG_KEY" ]; then
+            echo "::add-mask::$TG_KEY"
+            curl -sS "https://api.telegram.org/bot$TG_KEY/getMe" | grep -q '"ok":true' || { echo "::error::Telegram did not accept EURUSD_BOT_TOKEN. Copy it again from @BotFather."; exit 1; }
+            echo "telegram=yes" >> "$GITHUB_OUTPUT"
+          fi
+          API=https://api.cloudflare.com/client/v4; H="Authorization: Bearer $CF_KEY"
+          ACC="$(printf '%s' "$ACC_RAW" | tr -d '[:space:]')"
+          [ -n "$ACC" ] || ACC=$(curl -sS -H "$H" "$API/accounts" | jq -r '.result[0].id // empty')
+          [ -n "$ACC" ] || ACC=$(curl -sS -H "$H" "$API/memberships" | jq -r '.result[0].account.id // empty')
+          [ -n "$ACC" ] || { echo "::error::Cloudflare did not accept CLOUDFLARE_API_TOKEN."; exit 1; }
+          echo "::add-mask::$ACC"
+          SUB=$(curl -sS -H "$H" "$API/accounts/$ACC/workers/subdomain" | jq -r '.result.subdomain // empty')
+          [ -n "$SUB" ] || { echo "::error::Cloudflare did not give a workers.dev address."; exit 1; }
+          { echo "CLOUDFLARE_API_TOKEN=$CF_KEY"; echo "CLOUDFLARE_ACCOUNT_ID=$ACC"; echo "TG_KEY=$TG_KEY"; echo "OWNER_KEY=$OWNER_KEY"; echo "WORKER_URL=https://eurusd-signals.$SUB.workers.dev"; } >> "$GITHUB_ENV"
+      - name: Put the bot on Cloudflare
+        run: |
+          if ! npx --yes wrangler@4 deploy; then
+            echo "Trying again without the 10-minute safety check (free accounts can only have a few of those)."
+            sed -i '/^\[triggers\]/,/^crons/d' wrangler.toml
+            npx --yes wrangler@4 deploy
+          fi
+      - name: Check that it runs and reads prices
+        run: |
+          for i in $(seq 1 12); do
+            R=$(curl -sS -m 60 "$WORKER_URL/" || true)
+            echo "$R" | grep -q '"running":true' && break
+            sleep 8
+          done
+          echo "::notice title=Server::$R $WORKER_URL"
+          echo "$R" | grep -q '"running":true' || { echo "::error::The bot did not start."; exit 1; }
+      - name: Connect Telegram
+        if: steps.keys.outputs.telegram == 'yes'
+        run: |
+          jq -n --arg a "$TG_KEY" --arg b "$OWNER_KEY" '{TELEGRAM_BOT_TOKEN:$a} + (if ($b | test("^[0-9]+$")) then {OWNER_CHAT_ID:$b} else {} end)' > /tmp/s.json
+          npx --yes wrangler@4 secret bulk /tmp/s.json; rm -f /tmp/s.json
+          PASS=$(printf 'setup:%s' "$TG_KEY" | sha256sum | cut -c1-48); echo "::add-mask::$PASS"
+          for i in $(seq 1 12); do
+            sleep 8
+            R=$(curl -sS -m 90 -H "x-pass: $PASS" "$WORKER_URL/setup" || true)
+            echo "$R" | grep -q '"ok":true' && break
+          done
+          echo "::notice title=Telegram::$R"
+          echo "$R" | grep -q '"ok":true' || { echo "::error::Telegram setup failed."; exit 1; }
+      - name: Waiting for the Telegram key
+        if: steps.keys.outputs.telegram != 'yes'
+        run: echo "::notice title=Waiting::The server is ready. Add the secret EURUSD_BOT_TOKEN to connect Telegram."
