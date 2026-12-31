@@ -65,7 +65,7 @@ async function derivOnce(url, reqs, ms) {
     return await Promise.race([late(ms, 'Deriv'), (async () => {
       const r = await fetch(url, { headers: { Upgrade: 'websocket' } });
       ws = r.webSocket;
-      if (!ws) throw new Error('Deriv answered ' + r.status);
+      if (!ws) throw new Error('Deriv answered ' + r.status + ' ' + (await r.text().catch(() => '')).replace(/<style[\s\S]*?<\/style>|<script[\s\S]*?<\/script>|<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160));
       ws.accept();
       const got = {};
       return await new Promise((yes, no) => {
@@ -87,9 +87,9 @@ async function derivOnce(url, reqs, ms) {
 let goodUrl = DERIV[0];
 async function deriv(env, reqs, ms = 3500) {
   const urls = env.DERIV_URL ? [env.DERIV_URL] : [goodUrl, ...DERIV.filter(u => u !== goodUrl)];
-  let err;
-  for (const u of urls) { try { const r = await derivOnce(u, reqs, ms); goodUrl = u; return r; } catch (e) { err = e; } }
-  throw err;
+  const errs = [];
+  for (const u of urls) { try { const r = await derivOnce(u, reqs, ms); goodUrl = u; return r; } catch (e) { errs.push(new URL(u).host + ': ' + (e.message || e)); } }
+  throw new Error(errs.join(' | '));
 }
 const qCandles = (count, size, end = 'latest') => ({ ticks_history: 'frxEURUSD', adjust_start_time: 1, count, end: String(end), style: 'candles', granularity: size / 1000 });
 const qTick = (end = 'latest') => ({ ticks_history: 'frxEURUSD', adjust_start_time: 1, count: 1, end: String(end), style: 'ticks' });
