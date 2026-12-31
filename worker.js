@@ -301,7 +301,7 @@ export class Brain extends DurableObject {
       if (!this.sql.exec('SELECT COUNT(*) AS n FROM tasks').one().n) await this.arm();
     }
     const l = this.get('last'), n = this.get('norm'), at = this.sql.exec('SELECT MIN(at) AS a FROM tasks').one().a, e = this.get('tgError');
-    return { running: !!at && at > now - 60000, nextCheck: iso(at), mainFeed: c.main, backupFeed: c.back, checkedAt: iso(c.t), history: n ? n.n + ' candles, ' + n.day : 'not read yet', lastCandle: l && { closedAt: iso(l.T), price: l.close, timesNormal: +l.x.toFixed(2), from: l.src }, connected: !!this.get('since'), telegramProblem: !!e && now - e.t < 86400000 };
+    return { running: !!at && at > now - 60000, nextCheck: iso(at), mainFeed: c.main, backupFeed: c.back, checkedAt: iso(c.t), history: n ? n.n + ' candles, ' + n.day : 'not read yet', lastCandle: l && { closedAt: iso(l.T), price: l.close, timesNormal: +l.x.toFixed(2), from: l.src }, connected: !!this.get('since'), telegramProblem: !!e && now - e.t < 86400000, lastFeedCheck: this.get('feed'), lastError: this.get('lastError'), address: new URL(goodUrl).host };
   }
   // ----- commands -----
   begin() { if (!this.get('since')) { this.sql.exec('DELETE FROM signals'); this.put('since', Date.now()); } }   // the score starts when the owner is connected
