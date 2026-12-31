@@ -303,6 +303,17 @@ export class Brain extends DurableObject {
     const l = this.get('last'), n = this.get('norm'), at = this.sql.exec('SELECT MIN(at) AS a FROM tasks').one().a, e = this.get('tgError');
     return { running: !!at && at > now - 60000, nextCheck: iso(at), mainFeed: c.main, backupFeed: c.back, checkedAt: iso(c.t), history: n ? n.n + ' candles, ' + n.day : 'not read yet', lastCandle: l && { closedAt: iso(l.T), price: l.close, timesNormal: +l.x.toFixed(2), from: l.src }, connected: !!this.get('since'), telegramProblem: !!e && now - e.t < 86400000, lastFeedCheck: this.get('feed'), lastError: this.get('lastError'), address: new URL(goodUrl).host };
   }
+  // TEMPORARY: which price sources answer from here?
+  async probe() {
+    const now = Date.now(); if (now - (this.get('probeAt') || 0) < 15000) return this.get('probe'); this.put('probeAt', now);
+    const T = Math.floor(now / 900000) * 900, pg = async (name, url, h = {}) => { const t0 = Date.now(); try { const r = await fetch(url, { signal: AbortSignal.timeout(5000), headers: h }), x = await r.text(), i = x.search(/EUR\/?USD/); return [name, r.status, Date.now() - t0, x.slice(i > 0 ? i - 20 : 0).replace(/\s+/g, ' ').slice(0, 230)]; } catch (e) { return [name, 'x', Date.now() - t0, String(e.message || e)]; } };
+    const dv = async (name, url, reqs) => { const t0 = Date.now(); try { const r = await derivOnce(url, reqs, 6000); return [name, 'ok', Date.now() - t0, JSON.stringify(r.map(m => m.history ? [m.history.times.at(-1), m.history.prices.at(-1)] : (m.candles || []).length)).slice(0, 200)]; } catch (e) { return [name, 'x', Date.now() - t0, String(e.message || e).slice(0, 200)]; } };
+    const out = await Promise.all([
+      pg('swissquote', SWISSQUOTE), pg('fxcm', 'https://rates.fxcm.com/RatesXML'), pg('truefx', 'https://webrates.truefx.com/rates/connect.html?f=csv&c=EUR/USD'),
+      pg('yahoo', 'https://query1.finance.yahoo.com/v8/finance/chart/EURUSD=X?interval=1m&range=1d', { 'user-agent': 'Mozilla/5.0' }), pg('kraken', 'https://api.kraken.com/0/public/Ticker?pair=EURUSD'), pg('bitstamp', 'https://www.bitstamp.net/api/v2/ticker/eurusd/'),
+      dv('deriv core ticks', DERIV[1], [qTick(), qTick(T), qTick(T - 900)]), dv('deriv core candles', DERIV[1], [qCandles(4, 900000)]), dv('deriv ws ticks', DERIV[0], [qTick(), qTick(T), qTick(T - 900)])]);
+    const r = { t: new Date(now).toISOString(), out }; this.put('probe', r); return r;
+  }
   // ----- commands -----
   begin() { if (!this.get('since')) { this.sql.exec('DELETE FROM signals'); this.put('since', Date.now()); } }   // the score starts when the owner is connected
   async setup(origin) {
@@ -409,6 +420,7 @@ export default {
       if (req.headers.get('x-pass') !== await secret('setup', token)) return Response.json({ ok: false, error: 'wrong pass' }, { status: 403 });
       try { return Response.json(await brain(env).setup(url.origin)); } catch (e) { return Response.json({ ok: false, error: String(e.message || e) }, { status: 500 }); }
     }
+    if (url.pathname === '/probe') return new Response(JSON.stringify(await brain(env).probe(), null, 1));
     try { return Response.json({ bot: 'EUR/USD 15-minute signals', ...(await brain(env).health()) }, { headers: { 'cache-control': 'no-store' } }); } catch (e) { return Response.json({ running: false, error: String(e.message || e) }, { status: 500 }); }
   },
   // safety net: if the schedule ever stops, this starts it again
